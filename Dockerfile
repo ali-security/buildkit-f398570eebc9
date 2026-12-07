@@ -12,8 +12,7 @@ ARG STARGZ_SNAPSHOTTER_VERSION=v0.15.1
 ARG NERDCTL_VERSION=v2.1.2
 ARG DNSNAME_VERSION=v1.3.1
 ARG NYDUS_VERSION=v2.2.4
-ARG MINIO_VERSION=RELEASE.2025-09-07T16-13-09Z
-ARG MINIO_MC_VERSION=RELEASE.2025-08-13T08-35-41Z
+ARG SILO_VERSION=RELEASE.2026-08-06T00-00-00Z
 ARG AZURITE_VERSION=3.33.0
 ARG GOTESTSUM_VERSION=v1.9.0
 ARG DELVE_VERSION=v1.23.1
@@ -25,8 +24,8 @@ ARG BUILDKIT_DEBUG
 ARG EXPORT_BASE=alpine
 
 # minio for s3 integration tests
-FROM quay.io/minio/minio:${MINIO_VERSION} AS minio
-FROM quay.io/minio/mc:${MINIO_MC_VERSION} AS minio-mc
+# (quay.io/minio images are no longer pullable; silo is the MinIO fork upstream switched to)
+FROM pgsty/silo:${SILO_VERSION} AS minio
 
 # xx is a helper for cross-compilation
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
@@ -323,7 +322,13 @@ ARG TARGETPLATFORM
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
   xx-go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
-  xx-go install "github.com/wadey/gocovmerge@latest"
+  # gocovmerge has no go.mod, so @latest pulls the newest golang.org/x/tools,
+  # which requires a newer Go than this image; pin x/tools from the release window.
+  mkdir /tmp/gocovmerge && cd /tmp/gocovmerge
+  go mod init gocovmerge-build
+  go get github.com/wadey/gocovmerge@v0.0.0-20160331181800-b5bfa59ec0ad golang.org/x/tools@v0.37.0
+  xx-go install github.com/wadey/gocovmerge
+  cd /
   mkdir /out
   if ! xx-info is-cross; then
     /go/bin/gotestsum --version
@@ -436,8 +441,8 @@ ENV BUILDKIT_SETUP_CGROUPV2_ROOT=1
 ENV CGO_ENABLED=0
 ENV GOTESTSUM_FORMAT=standard-verbose
 COPY --link --from=gotestsum /out /usr/bin/
-COPY --link --from=minio /usr/bin/minio /usr/bin/
-COPY --link --from=minio-mc /usr/bin/mc /usr/bin/
+COPY --link --from=minio /usr/bin/silo /usr/bin/minio
+COPY --link --from=minio /usr/bin/mcli /usr/bin/mc
 COPY --link --from=nydus /out/nydus-static/* /usr/bin/
 COPY --link --from=stargz-snapshotter /out/* /usr/bin/
 COPY --link --from=rootlesskit /rootlesskit /usr/bin/

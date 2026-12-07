@@ -9,28 +9,25 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  # keep docker/bake-action from uploading .dockerbuild build-record artifacts
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -75,11 +72,16 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
       TESTFLAGS: "-v --timeout=60m"
       GOTESTSUM_FORMAT: "standard-verbose"
+      # Seal: opt in to the network integration tests (the Linux integration-tests
+      # image sets this in the Dockerfile) so TestBridgeNetworking runs on Windows
+      # instead of skipping; the other opt-in network tests skip on windows first.
+      BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -128,6 +130,9 @@ jobs:
           if [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=TestIntegration/$testSliceOffset.*/worker=${{ matrix.worker }}"
           fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${{ env.TESTFLAGS }} -run ^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$"
+          fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
       -
@@ -157,6 +162,8 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
+        # Seal: expand TESTFLAGS as a shell variable, not an inlined expression,
+        # so a test-filter's `-run ^(A|B)$` regex is not parsed as bash syntax.
         run: |
           mkdir -p ./bin/testreports
           gotestsum \
@@ -166,18 +173,18 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${TESTFLAGS}
         shell: bash
       -
-        name: Send to Codecov
+        name: Skipped tests report
         if: always()
-        uses: codecov/codecov-action@v5
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
+        shell: bash
+        run: |
+          f="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json"
+          if [ ! -f "$f" ]; then echo "no test report at $f"; exit 0; fi
+          echo "=== Skipped tests, one line per skip reason ==="
+          jq -rs 'def explain($t): if test("^dockerfile_test.go:10349:$") then . + " bare t.Skip() in clientFrontend.RequiresBuildctl: the case drives the buildctl CLI, which the frontend=client variant does not use; it runs under frontend=builtin" elif . == "" and ($t | test("/(TestBridgeNetworking|TestHostNetworking|TestRunDefaultNetwork|TestRunNoNetwork|TestRunHostNetwork|TestClientGatewayContainerHostNetworking)")) then "bare t.SkipNow(): opt-in network test, BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is set only in the Linux integration-tests image (Dockerfile ENV), not on this leg" elif . == "" then "skipped by parent test or no t.Skip message" else . end; reduce .[] as $e ({out:{},skip:[]}; if $e.Test == null then . elif $e.Action == "output" then .out[$e.Package + " " + $e.Test] += [$e.Output] elif $e.Action == "skip" then .skip += [$e.Package + " " + $e.Test] else . end) | .out as $o | [.skip[] | . as $t | {t: $t, r: (($o[$t] // []) | map(select(test("^\\s*(=== |--- )|^\\s*$") | not)) | map(gsub("^\\s+|\\s+$"; "")) | join(" ") | explain($t))}] | group_by(.r) | .[] | "SKIP x\(length) reason: \(.[0].r) -- tests: \(map(.t) | join(", "))"' "$f"
+          jq -rs '[.[] | select(.Test != null and (.Action == "pass" or .Action == "fail" or .Action == "skip"))] | group_by(.Action) | map("\(.[0].Action)=\(length)") | join(" ") | "Test totals (incl. subtests): " + .' "$f"
       -
         name: Generate annotations
         if: always()
@@ -197,14 +204,18 @@ jobs:
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  # Seal: the Vagrant job this release shipped can no longer provision: the
+  # generic/freebsd14 box is 14.0, whose pinned pkg set (release_2) is gone from
+  # pkg.FreeBSD.org, and newer vagrant-libvirt gem deps conflict with vagrant's
+  # bundled gems. This is upstream's own replacement of the job (moby/buildkit
+  # master: vmactions/freebsd-vm on 14.3, same smoke test).
   test-freebsd-amd64:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs:
       - build
     env:
       GOOS: freebsd
-      # https://github.com/hashicorp/vagrant/issues/13652
-      VAGRANT_DISABLE_STRICT_DEPENDENCY_ENFORCEMENT: 1
     steps:
       -
         name: Checkout
@@ -216,52 +227,83 @@ jobs:
           name: buildkit-freebsd-amd64
           path: ${{ env.DESTDIR }}
       -
-        name: Cache Vagrant boxes
-        uses: actions/cache@v4
+        name: Set up FreeBSD
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ runner.os }}-vagrant-${{ hashFiles('hack/Vagrantfile.freebsd') }}
-          restore-keys: |
-            ${{ runner.os }}-vagrant-
+          release: "14.3"
+          prepare: |
+            set -eux
+            freebsd-version -kru
+            kldstat -m nullfs >/dev/null 2>&1 || kldload nullfs
+            pkg bootstrap -y
+            pkg install -y git
+            # TODO: Pin runj until https://github.com/samuelkarp/runj/issues/72 is fixed.
+            fetch -o /tmp/runj.pkg https://pkg.FreeBSD.org/FreeBSD:14:amd64/release_5/All/runj-0.2.0_9.pkg
+            test "$(sha256 -q /tmp/runj.pkg)" = c653f741c87e0764e1ede0e3bc711c412f727aa42ab0a205ba189589e40349bc
+            pkg -o ASSUME_ALWAYS_YES=yes add /tmp/runj.pkg
       -
-        name: Install vagrant
+        name: Start daemons
+        shell: freebsd {0}
         run: |
-          set -x
-          wget -O - https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
-          sudo apt-get update
-          sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
-          sudo systemctl enable --now libvirtd
-          sudo chmod a+rw /var/run/libvirt/libvirt-sock
-          vagrant plugin install vagrant-libvirt
-          vagrant --version
-      -
-        name: Set up vagrant
-        run: |
-          ln -sf hack/Vagrantfile.freebsd Vagrantfile
-          vagrant up --no-tty
+          set -eux
+          mkdir -p /var/run/buildkit
+          install -m 755 bin/buildkitd /usr/local/bin/buildkitd
+          install -m 755 bin/buildctl /usr/local/bin/buildctl
+          install -m 755 bin/containerd /bin/containerd
+          buildkitd --version
+          containerd --version
+          daemon -f -o /var/log/containerd.log containerd --log-level debug
+          attempt=0
+          until [ -S /var/run/containerd/containerd.sock ]; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Timed out waiting for containerd" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          daemon -f -o /var/log/buildkitd.log /usr/local/bin/buildkitd --debug --debugaddr 127.0.0.1:6060
+          attempt=0
+          until buildctl debug workers; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Timed out waiting for BuildKit" >&2
+              exit 1
+            fi
+            sleep 1
+          done
       -
         name: Smoke test
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3.0.2
-        with:
-          timeout_minutes: 20
-          max_attempts: 5
-          command: |
-            vagrant up --provision-with=test-smoke
+        timeout-minutes: 5
+        run: |
+          freebsd /dev/stdin <<'EOF'
+          set -eux
+          mkdir -p .tmp/freebsd-smoke
+          cd .tmp/freebsd-smoke
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM dougrabson/freebsd-minimal:13
+          RUN echo "Hello, buildkit!"
+          DOCKERFILE
+          buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+          echo "FreeBSD smoke test summary: 1 test, 1 passed, 0 failed, 0 skipped (buildctl build of FROM dougrabson/freebsd-minimal:13 + RUN via buildkitd/containerd/runj)"
+          EOF
       -
         name: BuildKit logs
         if: always()
+        shell: freebsd {0}
         run: |
-          vagrant ssh -- "sudo cat /vagrant/.tmp/logs/buildkitd"
+          cat /var/log/buildkitd.log
       -
         name: Containerd logs
         if: always()
+        shell: freebsd {0}
         run: |
-          vagrant ssh -- "sudo cat /vagrant/.tmp/logs/containerd"
+          cat /var/log/containerd.log
 
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -283,3 +325,199 @@ jobs:
           targets: integration-tests-base
           set: |
             *.platform=${{ matrix.platform }}
+
+  # Seal: unit-test leg on macOS (the package must be tested on macOS); runs the
+  # same `./...` non-integration suite as the Windows `./...` leg above.
+  # Upstream never tests darwin, and a few tests exercise code that is
+  # unimplemented there; those run on the Linux and Windows legs instead:
+  # - MACOS_SKIP: tests that mount a native snapshot; containerd's
+  #   core/mount.(*Mount).mount returns ErrNotImplemented on darwin
+  #   (vendor/github.com/containerd/containerd/v2/core/mount/mount_darwin.go).
+  # - ./source/git: on darwin every git call re-execs the "umask-git" helper
+  #   (source/git/source_unix_nolinux.go), which the package's test binary never
+  #   registers (no reexec.Init in a TestMain), so all fetch tests fail with
+  #   "fork/exec .../umask-git: no such file or directory".
+  # - ./worker/containerd: its TestMain starts a registry mirror that needs the
+  #   `registry` and containerd binaries (Linux/Windows test images only) and
+  #   panics in RunMirror (nil flock Unlock) when they are absent.
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TESTFLAGS: "-v --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      TEST_REPORT_NAME: "test-macos"
+      MACOS_SKIP: "^(TestChecksumBasicFile|TestChecksumHardlinks|TestChecksumIncludeDoubleStar|TestChecksumIncludeExclude|TestChecksumIncludeSymlink|TestChecksumNonLexicalSymlinks|TestChecksumSymlinkNoParentScan|TestChecksumWildcardOrFilter|TestNeedScanChecksumRegression|TestPersistence|TestSymlinkAbsDirSuffix|TestSymlinkInPathScan|TestSymlinkNeedsScan|TestSymlinkThroughParent|TestSymlinksNoFollow|TestDiffOp|TestMergeOp|TestSnapshotExtract|TestHTTPChecksum|TestHTTPDefaultName|TestHTTPSource)$"
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: true
+      -
+        name: Install gotestsum
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+        run: |
+          testFlags="${{ env.TESTFLAGS }}"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} -run ^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$"
+          fi
+          pkgs=$(go list -mod=vendor ./... | grep -v -x -e 'github.com/moby/buildkit/source/git' -e 'github.com/moby/buildkit/worker/containerd' | tr '\n' ' ')
+          mkdir -p ./bin/testreports
+          gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="${pkgs}" \
+            -- \
+              "-mod=vendor" ${testFlags} -skip "${MACOS_SKIP}"
+        shell: bash
+      -
+        name: Skipped tests report
+        if: always()
+        shell: bash
+        run: |
+          echo "=== Not run on macOS (covered by the Linux and Windows legs) ==="
+          echo "EXCLUDED reason: containerd bind mount is ErrNotImplemented on darwin -- tests: ${MACOS_SKIP}"
+          echo "EXCLUDED reason: umask-git reexec helper unregistered in the darwin test binary -- package: github.com/moby/buildkit/source/git"
+          echo "EXCLUDED reason: TestMain needs the registry/containerd binaries absent on macOS -- package: github.com/moby/buildkit/worker/containerd"
+          f="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json"
+          if [ ! -f "$f" ]; then echo "no test report at $f"; exit 0; fi
+          echo "=== Skipped tests, one line per skip reason ==="
+          jq -rs 'def explain($t): if test("^dockerfile_test.go:10349:$") then . + " bare t.Skip() in clientFrontend.RequiresBuildctl: the case drives the buildctl CLI, which the frontend=client variant does not use; it runs under frontend=builtin" elif . == "" and ($t | test("/(TestBridgeNetworking|TestHostNetworking|TestRunDefaultNetwork|TestRunNoNetwork|TestRunHostNetwork|TestClientGatewayContainerHostNetworking)")) then "bare t.SkipNow(): opt-in network test, BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is set only in the Linux integration-tests image (Dockerfile ENV), not on this leg" elif . == "" then "skipped by parent test or no t.Skip message" else . end; reduce .[] as $e ({out:{},skip:[]}; if $e.Test == null then . elif $e.Action == "output" then .out[$e.Package + " " + $e.Test] += [$e.Output] elif $e.Action == "skip" then .skip += [$e.Package + " " + $e.Test] else . end) | .out as $o | [.skip[] | . as $t | {t: $t, r: (($o[$t] // []) | map(select(test("^\\s*(=== |--- )|^\\s*$") | not)) | map(gsub("^\\s+|\\s+$"; "")) | join(" ") | explain($t))}] | group_by(.r) | .[] | "SKIP x\(length) reason: \(.[0].r) -- tests: \(map(.t) | join(", "))"' "$f"
+          jq -rs '[.[] | select(.Test != null and (.Action == "pass" or .Action == "fail" or .Action == "skip"))] | group_by(.Action) | map("\(.[0].Action)=\(length)") | join(" ") | "Test totals (incl. subtests): " + .' "$f"
+
+  # Seal: the Linux `./...` non-integration leg of upstream's buildkit.yml test
+  # matrix (include `pkg: ./...`, `skip-integration-tests: 1`), run the same way
+  # as .github/workflows/.test.yml: in the privileged integration-tests image via
+  # ./hack/test. Covers the Linux-only packages (executor/*, source/git unix tests).
+  test-linux-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      TEST_IMAGE_BUILD: "0"
+      TEST_REPORT_NAME: "test-linux-unit"
+    steps:
+      -
+        name: Prepare
+        run: |
+          testFlags="${{ env.TESTFLAGS }}"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} -run ^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$"
+          fi
+          echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Expose GitHub Runtime
+        uses: crazy-max/ghaction-github-runtime@v3
+      -
+        name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      -
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          version: ${{ env.SETUP_BUILDX_VERSION }}
+          driver-opts: image=${{ env.SETUP_BUILDKIT_IMAGE }}
+          buildkitd-flags: --debug
+      -
+        name: Build test image
+        uses: docker/bake-action@v6
+        with:
+          targets: integration-tests
+          set: |
+            *.cache-from=type=gha,scope=build-integration-tests
+            *.cache-to=type=gha,scope=build-integration-tests,repository=${{ github.repository }},ghtoken=${{ secrets.GITHUB_TOKEN }}
+      -
+        name: Test
+        run: |
+          ./hack/test
+        env:
+          TEST_REPORT_SUFFIX: -${{ env.TEST_REPORT_NAME }}
+          TESTPKGS: ./...
+          SKIP_INTEGRATION_TESTS: 1
+          CACHE_FROM: type=gha,scope=build-integration-tests
+      -
+        name: Skipped tests report
+        if: always()
+        shell: bash
+        run: |
+          f="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json"
+          if [ ! -f "$f" ]; then echo "no test report at $f"; exit 0; fi
+          echo "=== Skipped tests, one line per skip reason ==="
+          jq -rs 'def explain($t): if test("^dockerfile_test.go:10349:$") then . + " bare t.Skip() in clientFrontend.RequiresBuildctl: the case drives the buildctl CLI, which the frontend=client variant does not use; it runs under frontend=builtin" elif . == "" and ($t | test("/(TestBridgeNetworking|TestHostNetworking|TestRunDefaultNetwork|TestRunNoNetwork|TestRunHostNetwork|TestClientGatewayContainerHostNetworking)")) then "bare t.SkipNow(): opt-in network test, BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is set only in the Linux integration-tests image (Dockerfile ENV), not on this leg" elif . == "" then "skipped by parent test or no t.Skip message" else . end; reduce .[] as $e ({out:{},skip:[]}; if $e.Test == null then . elif $e.Action == "output" then .out[$e.Package + " " + $e.Test] += [$e.Output] elif $e.Action == "skip" then .skip += [$e.Package + " " + $e.Test] else . end) | .out as $o | [.skip[] | . as $t | {t: $t, r: (($o[$t] // []) | map(select(test("^\\s*(=== |--- )|^\\s*$") | not)) | map(gsub("^\\s+|\\s+$"; "")) | join(" ") | explain($t))}] | group_by(.r) | .[] | "SKIP x\(length) reason: \(.[0].r) -- tests: \(map(.t) | join(", "))"' "$f"
+          jq -rs '[.[] | select(.Test != null and (.Action == "pass" or .Action == "fail" or .Action == "skip"))] | group_by(.Action) | map("\(.[0].Action)=\(length)") | join(" ") | "Test totals (incl. subtests): " + .' "$f"
+
+  # Seal: produce the Go module zip (the artifact proxy.golang.org serves) from
+  # the checked-out tree with golang.org/x/mod/zip.CreateFromDir, which applies
+  # the proxy's own inclusion rules (drops vendor/, .git/, nested modules).
+  module-zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: true
+          cache-dependency-path: src/go.sum
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "${{ runner.temp }}/modzip/out" "${{ runner.temp }}/modzip/tool"
+          cd "${{ runner.temp }}/modzip/tool"
+          cat > main.go <<'GOEOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          GOEOF
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.24.0
+          go run . github.com/moby/buildkit v0.25.1 "${{ github.workspace }}/src" "${{ runner.temp }}/modzip/out/v0.25.1.zip"
+          unzip -l "${{ runner.temp }}/modzip/out/v0.25.1.zip" | tail -3
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/modzip/out/v0.25.1.zip
+          if-no-files-found: error
+          retention-days: 1
